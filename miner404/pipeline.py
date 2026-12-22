@@ -118,10 +118,15 @@ ASTRA_STEPS = (6, 4, 1)
 
 ASTRA62 = "gpt-6.2-astra"
 LATE = "gpt-6.3-astra"
-LATE_FIRST = 6
+LATE_FIRST = 5
 LATE_THINKING = 5500
 LATE_NEED = 11500
 LIGHT_NEED = 6000
+RESCUE_POINTED = 4
+RESCUE_TRIES = 24
+LATE_ASK = 1024
+LAST_CALL = (SOL, "high")
+LAST_NEED, LAST_MAX, LAST_TIMES = 9000, 14000, 1
 LA_CAP = 8000
 P12_EFFORT = "high"
 P12_STEP = -1
@@ -742,6 +747,7 @@ class StagePlan:
     render_cap: int = 0
     tail: tuple[Step, ...] = ()
     full: tuple[Step, ...] = ()
+    draft_review: bool = False
 
 
 @dataclass
@@ -842,7 +848,9 @@ class Pipeline:
         self.instructions = self.instructions + prompts.FAC_DOC
         self.astra_cap = ASTRA_MAX_OUTPUT
         self.late_cap = ASTRA_MAX_OUTPUT
+        self.heavy = 0
         self.late = False
+        self.last, self.last_used = False, 0
         self.full_used = False
         self.gate_estimate = None
         self.rewrite_usage = {}
@@ -937,10 +945,19 @@ class Pipeline:
         from .budget import CHARS_PER_TOKEN, TOKENS_PER_IMAGE
         weights = PRICING["models"][LATE]
         text = len(self.instructions) + len(module.raw) + len(prompts.REWRITE_PATCH) + 3000
-        left = (CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits - sum(self.gate_reserve(2))
+        left = (CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits
+                - self.lean_held() - 2 * worst_case(SOL, 900, 3, LATE_ASK)
                 - (text / CHARS_PER_TOKEN + 8 * TOKENS_PER_IMAGE) * weights["input_credits_per_token"])
         need = min(LATE_NEED, int(len(module.raw) / MODULE_CHARS_PER_TOKEN) + LATE_THINKING)
         return min(ASTRA_MAX_OUTPUT, int(left // weights["output_credits_per_token"])), need
+
+    def last_room(self, module: Candidate) -> int:
+        """Output cap for the closing parts step by LAST_CALL, after its two gate asks and the held LP call."""
+        weights = PRICING["models"][LAST_CALL[0]]
+        tokens = 0.4162 * (len(self.instructions) + len(module.raw) + 6500) + 1000 * (5 + len(self.closeup)) + 1500
+        left = (CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits - self.lean_held()
+                - 2 * worst_case(SOL, 900, 3, LATE_ASK) - tokens * weights["input_credits_per_token"])
+        return int(left // weights["output_credits_per_token"])
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         """Rounds before LATE_FIRST follow the full schedule. After them come edits by LATE while the credits allow one.
@@ -954,6 +971,11 @@ class Pipeline:
                     edit = base[index] if cap >= need else replace(base[index], rewrites=())
                     if again and LIGHT_NEED <= cap < need and base[index].rewrites:
                         edit = replace(base[index], rewrites=((LATE, "medium"),), fallback=None)
+                    elif again and cap < need and self.last_used < LAST_TIMES and base[index].rewrites:
+                        room = self.last_room(module)
+                        if room >= LAST_NEED:
+                            self.last, self.last_used, self.late_cap = True, self.last_used + 1, min(room, LAST_MAX)
+                            edit = replace(base[index], rewrites=(LAST_CALL,), fallback=None)
                     return [edit, *(replace(step, rewrites=()) for step in base[index + 1:])]
                 self.plan, self.full_used = replace(self.plan, steps=self.plan.full, full=()), True
                 base = list(self.plan.steps)
@@ -1079,13 +1101,19 @@ class Pipeline:
                 rest[i] = replace(rest[i], rewrites=((SOL, "high"),), fallback=None)
         return rest
 
-    def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int) -> dict[str, dict]:
+    def draft_review_notes(self, pool: ThreadPoolExecutor, draft: Candidate) -> str:
+        found = self.draft_notes_each(pool, {draft.name: draft}, [draft.name], 0, prompts.DRAFT_REVIEW_USER).get(draft.name) or {}
+        lines = [f"- {text.strip()[:300]}" for text in found.get("weaknesses", []) if text.strip()]
+        return prompts.DRAFT_REVIEW.format(notes="\n".join(lines)) if lines else ""
+
+    def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int,
+                         user: str = prompts.DRAFT_NOTES_USER) -> dict[str, dict]:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         calls = [Call(CRITIQUE_ID + offset + 1 + k, SOL, prompts.DRAFT_NOTES_SYSTEM,
                       [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup,
                        {"type": "input_text", "text": "CANDIDATE FRONT VIEWS:"}, image(by[label].front),
                        {"type": "input_text", "text": "CANDIDATE GRID:"}, image(by[label].sides),
-                       {"type": "input_text", "text": prompts.DRAFT_NOTES_USER}],
+                       {"type": "input_text", "text": user}],
                       "medium", SELECT_MAX_OUTPUT, text=prompts.DRAFT_NOTES_SCHEMA)
                  for k, label in enumerate(chosen)]
         found = {}
@@ -1110,7 +1138,7 @@ class Pipeline:
     def gate_reserve(self, views: int = 2) -> tuple[float, ...]:
 
 
-        return tuple(self.worst(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
+        return tuple(self.worst(self.ask_call(0, b"", b"", angle, LATE_ASK if self.late else GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
@@ -1121,7 +1149,7 @@ class Pipeline:
             self.gate_notes = ""
             return True
         if LOW_BUDGET:
-            max_output = min(max_output, GATE_LOW_MAX_OUTPUT)
+            max_output = min(max_output, LATE_ASK if self.late else GATE_LOW_MAX_OUTPUT)
         p12 = LOW_BUDGET and self.p12_done
         if p12:
             max_output = min(max_output, P12_ASK_MAX_OUTPUT)
@@ -1333,7 +1361,8 @@ class Pipeline:
             *views,
             {"type": "input_image", "image_url": data_url(parent.sides), "detail": "high"},
             {"type": "input_text", "text": prompts.rewrite_template("lines" if patch_edit and model == LATE else "patch" if patch_edit else "full", self.plan.keep_dark).format(
-                source=patch.numbered(parent.raw) if patch_edit and model == LATE else parent.raw, focus=prompts.REWRITE_FOCUS[self.mtg_focus(focus)] + extra)},
+                source=patch.numbered(parent.raw) if patch_edit and model == LATE else parent.raw, focus=prompts.REWRITE_FOCUS[self.mtg_focus(focus)] + extra
+                + (prompts.vertex_note(self.heavy, VERTEX_LIMIT, VERTEX_GOAL) if self.heavy else ""))},
         ])
         if patch_edit:
             call.instructions = (prompts.lines_instructions if model == LATE else prompts.patch_instructions)(self.instructions)
@@ -1343,6 +1372,9 @@ class Pipeline:
         if LOW_BUDGET:
             call.reserve_output = sized_output(model, effort, patch_edit, len(parent.raw) / MODULE_CHARS_PER_TOKEN,
                                                call.max_output_tokens)
+        if self.last:
+            call.max_output_tokens = min(call.max_output_tokens, self.late_cap)
+            call.reserve_output = call.max_output_tokens
         return call
 
     def vertex_call(self, request_id: int, raw: str, count: int) -> Call:
@@ -1359,6 +1391,7 @@ class Pipeline:
             views = zoomed_views(front)
             grid = to_jpeg(self.renderer.render(source, GRID_VIEW))
         except RenderRejected as rejection:
+            self.heavy = vertex_count(rejection.detail_json) or self.heavy
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
         if self.background and not self.renderer.over(CHAIN_ROOM + 6):
@@ -1370,12 +1403,88 @@ class Pipeline:
         candidate.shots = judge_shots(front)[:2]
         return candidate
 
+    def without_broken_edits(self, name: str, base: str, reply: str, errors: str) -> Candidate | None:
+        """The same reply without the line edits that break the module. First the edits the error points at, then a search by halves."""
+        total = patch.finished_lines(reply)
+        if total < 2 or "RENDER_TIMEOUT:" in errors or "RENDER_CAP" in errors:
+            return None
+        tries = 0
+
+        def attempt(keep: list[int]) -> tuple[str, str]:
+            nonlocal tries
+            tries += 1
+            applied = patch.apply_lines(base, reply, extract_source, set(keep))
+            if applied.code is None or not _EXPORT.search(applied.code):
+                return "", "none"
+            raw = fix_module(applied.code)
+            try:
+                self.renderer.render(self.wrap(raw), FRONT_JUDGE)
+                return raw, ""
+            except RenderRejected as rejection:
+                return raw, rejection.detail_json
+
+        keep, raw, found = list(range(total)), "", errors
+        for _ in range(RESCUE_POINTED):
+            source = self.wrap(fix_module(patch.apply_lines(base, reply, extract_source, set(keep)).code or ""))
+            bad = patch.suspects(base, reply, keep, source, found)
+            if not bad or len(bad) >= len(keep):
+                break
+            keep = [i for i in keep if i not in bad]
+            raw, found = attempt(keep)
+            if not found:
+                break
+        if found:
+            keep = []
+
+            def grow(chunk: list[int]) -> None:
+                nonlocal keep
+                if tries >= RESCUE_TRIES or self.renderer.over(CHAIN_ROOM):
+                    return
+                if not attempt(keep + chunk)[1]:
+                    keep = keep + chunk
+                elif len(chunk) > 1:
+                    half = len(chunk) // 2
+                    grow(chunk[:half])
+                    grow(chunk[half:])
+
+            grow(list(range(total // 2)))
+            grow(list(range(total // 2, total)))
+            if not keep:
+                return None
+            raw = fix_module(patch.apply_lines(base, reply, extract_source, set(keep)).code or "")
+        wide = patch.same_part(base, reply, set(range(total)) - set(keep))
+        whole = [i for i in range(total) if i not in wide]
+        if not whole:
+            return None
+        if len(whole) < len(keep):
+            keep = whole
+            raw = fix_module(patch.apply_lines(base, reply, extract_source, set(keep)).code or "")
+        outcome = self.render_module(name, self.wrap(raw), raw)
+        if not isinstance(outcome, Candidate):
+            return None
+        outcome.notes = reply.split("```")[0].strip()[:2000]
+        return outcome
+
+    def rescued(self, name: str, base: str, reply: str, errors: str) -> Candidate | None:
+        """The rescue, or None when anything in it fails, so the usual repair path goes on."""
+        give_ups = self.renderer.give_ups
+        try:
+            return self.without_broken_edits(name, base, reply, errors)
+        except (ExchangePending, WitnessError):
+            raise
+        except Exception:
+            return None
+        finally:
+            self.renderer.give_ups = give_ups
+
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
                 bases: dict[int, str] | None = None, hold: list[float] | None = None) -> list[Candidate | None]:
         results: list[Candidate | None] = [None] * len(calls)
         rejected: list[tuple[int, str, str]] = []
         waiting = []
+        replies: dict[int, str] = {}
         for index, reply in enumerate(self.run_stage(pool, calls)):
+            replies[index] = reply.output_text if reply is not None else ""
             if reply is not None and bases is not None and index in bases:
                 applied = (patch.apply_lines if calls[index].model == LATE else patch.apply)(bases[index], reply.output_text, extract_source)
                 raw = applied.code if applied.code is not None and _EXPORT.search(applied.code) else None
@@ -1393,6 +1502,14 @@ class Pipeline:
                 waiting += calls[index].asks
             else:
                 rejected.append((index, raw, outcome[1]))
+        for item in list(rejected):
+            index, _, errors = item
+            if bases is not None and index in bases and calls[index].model == LATE and not self.renderer.over(CHAIN_ROOM):
+                saved = self.rescued(names[index], bases[index], replies[index], errors)
+                if saved is not None:
+                    results[index] = saved
+                    waiting += calls[index].asks
+                    rejected.remove(item)
         if self.renderer.over(CHAIN_ROOM):
             rejected = []
         repairs = [
@@ -1582,6 +1699,8 @@ class Pipeline:
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             self.face_on(pool, survivors[0])
+            if plan.draft_review:
+                self.gate_notes = self.draft_review_notes(pool, survivors[0])
             steps = list(routed)
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)
@@ -1608,7 +1727,10 @@ class Pipeline:
             if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
+            first_notes = self.gate_notes if index == 0 and plan.draft_review else None
             survivors = self.advance(pool, survivors, step, index)
+            if first_notes and self.gate_notes == first_notes:
+                self.gate_notes = ""
             self.best_so_far = survivors[0].source
         return survivors
 
@@ -1953,7 +2075,7 @@ class Pipeline:
                 if step.fallback and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
                 if LOW_BUDGET:
-                    floor = TC_FLOOR_PATCH if step.patch else TC_FLOOR
+                    floor = LAST_NEED if self.last else TC_FLOOR_PATCH if step.patch else TC_FLOOR
                     while (floor < call.max_output_tokens
                            and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full)))):
                         call.max_output_tokens = max(floor, call.max_output_tokens - 1000)
