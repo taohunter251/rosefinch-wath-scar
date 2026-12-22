@@ -86,3 +86,21 @@ _VPS = list(ACTIVE_PLAN.steps)
 assert _VPS[5].rewrites and not _VPS[5].patch and _VPS[5].rewrites[0][1] == 'max' and _VP not in _VPS[5].nudge
 _VPS[5] = _replace(_VPS[5], nudge=_VPS[5].nudge + _VP)
 ACTIVE_PLAN = _replace(ACTIVE_PLAN, steps=tuple(_VPS))
+
+
+_SM_ST = (" Also make every raised decoration the photo shows (sculpted figures, reliefs, embossing, carved patterns, feathers"
+          " and other attached pieces) as real 3D geometry, not a texture, with its size and height as in the photo, and give every"
+          " board, plate, band, ring, strap and cushion the thickness the photo shows relative to its width.")
+_SM_CK = (" Also check that raised decorations stand out as real geometry and that boards, plates, bands and cushions have the"
+          " photo's thickness.")
+_SM_GL = (" Also make glass, clear plastic, mesh and other see-through parts look as they do in the photo: visible edges and rims,"
+          " the right tint and reflections, and enough opacity that they do not fade into the background.")
+_SM_TX = (" Also reproduce every piece of text, number, scale mark and engraving the photo shows, legibly, at the photo's size"
+          " and place.")
+_LE = list(ACTIVE_PLAN.steps)
+for _i, _t in ((2, "\n" + (_SM_ST + _SM_CK).strip()), (3, _SM_GL), (4, "\n" + _SM_TX.strip())):
+    assert _LE[_i].rewrites == (("gpt-6.2-sol", "xhigh"),) and not _LE[_i].patch
+    _LE[_i] = _replace(_LE[_i], nudge=_LE[_i].nudge + _t)
+assert len(_LE) == 14 and _LE[9].gate_views == 2 and not _LE[9].patch and _LE[5].rewrites[0][1] == 'max'
+ACTIVE_PLAN = _replace(ACTIVE_PLAN, full=tuple(_LE), steps=tuple(_LE[:6]) + (
+    _replace(_LE[9], nudge=_LE[9].nudge + _SM_ST + _SM_GL + _SM_TX, rewrites=(("gpt-6.3-astra", "high"),), fallback=None, patch=True),) * 8)
