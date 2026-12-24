@@ -545,5 +545,14 @@ REWRITE_LINES = REWRITE_PATCH.replace(_SEARCH_FORMAT, _LINES_FORMAT, 1)
 assert REWRITE_LINES != REWRITE_PATCH and "SEARCH" not in REWRITE_LINES
 
 
+FIRST_MODULE_ONLY = ("Essential patterns", "Complete example", "Failure codes")
+
+
+def edit_rules(instructions: str) -> str:
+    """The rules without the sections that only help to write a first module; an edit starts from a module that already runs."""
+    head, *sections = instructions.split("\n## ")
+    return "\n## ".join([head, *(part for part in sections if not part.startswith(FIRST_MODULE_ONLY))])
+
+
 def lines_instructions(instructions: str) -> str:
-    return patch_instructions(instructions).replace("SEARCH/REPLACE edit blocks", "LINES/REPLACE edit blocks")
+    return edit_rules(patch_instructions(instructions)).replace("SEARCH/REPLACE edit blocks", "LINES/REPLACE edit blocks")
