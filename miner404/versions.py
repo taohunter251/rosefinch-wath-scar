@@ -111,5 +111,5 @@ _LANDMARKS = (
 )
 _LS = list(ACTIVE_PLAN.steps)
 assert _LS[0].focus == ('shapekc',)
-_LS[0] = _replace(_LS[0], nudge=_LS[0].nudge + _LANDMARKS)
+_LS[0] = _replace(_LS[0], patch=True, nudge=_LS[0].nudge + _LANDMARKS)
 ACTIVE_PLAN = _replace(ACTIVE_PLAN, steps=tuple(_LS))
